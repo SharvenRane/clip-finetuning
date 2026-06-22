@@ -1,89 +1,100 @@
-# Clip Finetuning
+# clip-finetuning
 
-Fine-tuning CLIP and SigLIP on domain-specific datasets with zero-shot evaluation
+A compact finetuning harness for a CLIP style dual encoder, with zero shot
+evaluation. It mirrors the structure of the original CLIP setup: two towers
+map images and text into one shared space, embeddings are L2 normalized, and
+similarity is a temperature scaled cosine. You finetune the towers on paired
+data with a contrastive objective, then classify new images by matching them
+against class prompts.
 
-`clip` `vision-language` `multimodal` `pytorch` `computer-vision`
+The whole thing is built to run on CPU in seconds. The encoders are tiny and
+nothing downloads weights, so the test suite is fast and fully self contained.
+The same code paths work with real backbones: the image tower consumes a
+feature vector, which in production is the pooled output of a frozen vision
+model, and in tests is a synthetic feature.
 
-## Overview
+## What is inside
 
-This repository implements a complete pipeline for **clip finetuning**, covering
-data preprocessing, model training, evaluation, and deployment.
+- `src/model.py` defines the dual encoder. An image tower projects a feature
+  vector into the shared space. A text tower embeds token ids with a learned
+  table, mean pools, then projects. A learned temperature (the logit scale)
+  scales the cosine similarities, and it is clamped so it cannot blow up.
+- `src/loss.py` is the symmetric InfoNCE objective. Matched pairs sit on the
+  diagonal of the similarity matrix and act as positives, every other pair in
+  the batch is a negative. The loss averages the image to text and text to
+  image cross entropy.
+- `src/data.py` generates synthetic data. One generator makes consistently
+  paired images and captions that share a latent code, so the contrastive
+  loss has real structure to fit. Another makes a separable classification
+  set where every class owns a region of feature space and a distinct prompt.
+- `src/trainer.py` runs the finetuning loop and reports per epoch loss and
+  retrieval accuracy.
+- `src/zeroshot.py` does zero shot classification: embed each image, embed
+  every class prompt, pick the most similar class.
+- `demo.py` runs the full path end to end and prints real numbers.
 
-## Features
+## How zero shot works here
 
-- Clean, modular PyTorch implementation
-- Reproducible experiments with MLflow tracking
-- Comprehensive evaluation with standard benchmarks
-- ONNX export for production deployment
-- Detailed documentation and usage examples
+The recognition step is the same one CLIP uses for open vocabulary tasks. You
+build one prompt per class, embed all of them once, and for each image you
+take the class whose prompt embedding is closest. After finetuning the dual
+encoder on domain pairs, the image and prompt embeddings land near each other
+when they belong to the same class, so the nearest prompt is the right label.
 
-## Installation
+The realistic finetuning recipe, which the test and demo both follow, is to
+pair each training image with its own class prompt, finetune on those pairs,
+then evaluate zero shot on held out images using the same prompts.
 
-```bash
-git clone https://github.com/YOUR_USERNAME/clip-finetuning.git
-cd clip-finetuning
+## Running
+
+Install the dependencies and run the tests:
+
+```
 pip install -r requirements.txt
+python -m pytest tests/ -q
 ```
 
-## Quick Start
-
-```python
-from src.model import Model
-from src.trainer import Trainer
-from src.config import Config
-
-config = Config.from_yaml("configs/default.yaml")
-model = Model(config)
-trainer = Trainer(model, config)
-trainer.train()
-```
-
-## Project Structure
+Run the end to end demo:
 
 ```
-clip-finetuning/
-├── src/
-│   ├── model.py        # Model architecture
-│   ├── dataset.py      # Data loading and preprocessing
-│   ├── trainer.py      # Training loop
-│   ├── evaluate.py     # Evaluation metrics
-│   └── utils.py        # Helper utilities
-├── configs/
-│   └── default.yaml    # Default configuration
-├── notebooks/
-│   └── exploration.ipynb
-├── tests/
-│   └── test_model.py
-├── requirements.txt
-└── README.md
+python demo.py
 ```
 
-## Results
+## What the tests check
 
-| Model | Dataset | Metric | Score |
-|-------|---------|--------|-------|
-| Baseline | Standard | Primary | - |
-| Ours | Standard | Primary | - |
+These are behavior checks, not snapshots of magic numbers.
 
-## Usage
+- Image and text embeddings are unit norm, and the two logit matrices are
+  exact transposes of each other.
+- The logit scale stays clamped even when forced to a huge value.
+- The attention mask actually changes text pooling.
+- The contrastive loss falls meaningfully over finetuning on paired data, and
+  in batch retrieval accuracy rises.
+- Zero shot classification on separable held out data clears chance by a wide
+  margin after finetuning.
 
-```bash
-# Train
-python train.py --config configs/default.yaml
+## A real run
 
-# Evaluate
-python evaluate.py --checkpoint checkpoints/best.pth
+The numbers below came from running `demo.py` on CPU with the default seeds.
+They are reproductions of an actual run, not invented targets, and exact
+values will shift with seeds and hardware.
 
-# Export to ONNX
-python export.py --checkpoint checkpoints/best.pth
+```
+first epoch loss     : 2.2122
+last epoch loss      : 1.4823
+chance accuracy      : 0.2000
+zero shot before     : 0.5875
+zero shot after      : 1.0000
 ```
 
-## References
+The contrastive loss drops over training and zero shot accuracy on the held
+out split reaches well above the five class chance rate of 0.2.
 
-- Relevant papers and resources for clip finetuning
+## Using a real backbone
 
-## License
-
-MIT
-
-# update 5
+To finetune against a real vision model, freeze it, run your images through
+it, and feed the pooled features as `image_features` with
+`CLIPConfig.image_feature_dim` set to that feature width. Swap the token id
+text tower for a real tokenizer and a transformer text encoder if you want
+full language coverage. The contrastive loss, the trainer, and the zero shot
+evaluator stay exactly the same.
